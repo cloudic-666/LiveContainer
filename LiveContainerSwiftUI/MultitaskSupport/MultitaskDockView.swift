@@ -125,48 +125,61 @@ class AppInfoProvider {
     }
 }
 
-// MARK: - Pass-through Overlay Container (auto-tracks rotation & safeArea)
+// MARK: - Dedicated Pass-through Overlay Window (system-standard floating UI, always rotates & stays on top)
 @available(iOS 16.0, *)
-final class DockOverlayContainerView: UIView {
-    var onLayoutChange: (() -> Void)?
-    private var lastBounds: CGRect = .zero
-    private var lastSafeArea: UIEdgeInsets = .zero
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = .clear
-        isOpaque = false
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
+final class DockOverlayWindow: UIWindow {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        for subview in subviews.reversed() {
+        guard let rootView = rootViewController?.view else { return nil }
+        let converted = convert(point, to: rootView)
+        for subview in rootView.subviews.reversed() {
             guard !subview.isHidden, subview.alpha > 0.01, subview.isUserInteractionEnabled else { continue }
-            let converted = convert(point, to: subview)
-            if let hit = subview.hitTest(converted, with: event) {
+            let subPoint = rootView.convert(converted, to: subview)
+            if let hit = subview.hitTest(subPoint, with: event) {
                 return hit
             }
         }
         return nil
     }
+}
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
+@available(iOS 16.0, *)
+final class DockOverlayRootViewController: UIViewController {
+    var onLayoutChange: (() -> Void)?
+    private var lastBounds: CGRect = .zero
+    private var lastSafeArea: UIEdgeInsets = .zero
+
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .all }
+    override var prefersStatusBarHidden: Bool { false }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+        view.isOpaque = false
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
         notifyIfGeometryChanged()
     }
 
-    override func safeAreaInsetsDidChange() {
-        super.safeAreaInsetsDidChange()
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
         notifyIfGeometryChanged()
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { _ in
+            self.onLayoutChange?()
+        }, completion: { _ in
+            self.onLayoutChange?()
+        })
     }
 
     private func notifyIfGeometryChanged() {
-        if bounds != lastBounds || safeAreaInsets != lastSafeArea {
-            lastBounds = bounds
-            lastSafeArea = safeAreaInsets
+        if view.bounds != lastBounds || view.safeAreaInsets != lastSafeArea {
+            lastBounds = view.bounds
+            lastSafeArea = view.safeAreaInsets
             onLayoutChange?()
         }
     }
@@ -195,7 +208,8 @@ final class DockOverlayContainerView: UIView {
     @Published var recentAppUUIDs: [String] = []
     @Published var isOnRightEdge: Bool = true
     private var activeEdgeGestures: [UIScreenEdgePanGestureRecognizer] = []
-    private var dockOverlayContainer: DockOverlayContainerView?
+    private var dockOverlayWindow: DockOverlayWindow?
+    private var dockOverlayRootVC: DockOverlayRootViewController?
     private var pendingPanelPiPFallbackWorkItem: DispatchWorkItem?
     private var lastHandledPiPTimestamp: Double = 0
 
@@ -335,12 +349,13 @@ final class DockOverlayContainerView: UIView {
     public var keyWindow: UIWindow? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
-        return activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
+        let hostWindows = activeScene?.windows.filter { !($0 is DockOverlayWindow) } ?? []
+        return hostWindows.first(where: { $0.isKeyWindow }) ?? hostWindows.first
     }
 
     public var safeAreaInsets: UIEdgeInsets {
-        if let container = dockOverlayContainer, container.window != nil {
-            return container.safeAreaInsets
+        if let rootView = dockOverlayRootVC?.view, rootView.window != nil {
+            return rootView.safeAreaInsets
         }
         if #available(iOS 11.0, *) {
             return keyWindow?.safeAreaInsets ?? .zero
@@ -349,8 +364,8 @@ final class DockOverlayContainerView: UIView {
     }
 
     private var currentScreenBounds: CGRect {
-        if let container = dockOverlayContainer, container.bounds.width > 1, container.bounds.height > 1 {
-            return container.bounds
+        if let rootView = dockOverlayRootVC?.view, rootView.bounds.width > 1, rootView.bounds.height > 1 {
+            return rootView.bounds
         }
         return keyWindow?.bounds ?? UIScreen.main.bounds
     }
@@ -564,28 +579,36 @@ final class DockOverlayContainerView: UIView {
         }
     }
 
-    private func ensureOverlayContainer(in window: UIWindow) -> DockOverlayContainerView {
-        if let existing = dockOverlayContainer, existing.superview === window {
-            return existing
+    private func ensureOverlayRootVC(in window: UIWindow) -> DockOverlayRootViewController? {
+        guard let windowScene = window.windowScene else { return nil }
+        if let existingWindow = dockOverlayWindow,
+           existingWindow.windowScene === windowScene,
+           let rootVC = dockOverlayRootVC {
+            existingWindow.isHidden = false
+            return rootVC
         }
-        dockOverlayContainer?.removeFromSuperview()
-        let container = DockOverlayContainerView(frame: window.bounds)
-        container.translatesAutoresizingMaskIntoConstraints = false
-        container.onLayoutChange = { [weak self] in
+        dockOverlayWindow?.isHidden = true
+        dockOverlayWindow = nil
+        dockOverlayRootVC = nil
+
+        let overlayWindow = DockOverlayWindow(windowScene: windowScene)
+        overlayWindow.windowLevel = UIWindow.Level.statusBar + 10
+        overlayWindow.backgroundColor = .clear
+        overlayWindow.isOpaque = false
+
+        let rootVC = DockOverlayRootViewController()
+        rootVC.onLayoutChange = { [weak self] in
             DispatchQueue.main.async {
                 guard let self, self.isVisible else { return }
                 self.updateDockFrame(animated: false)
             }
         }
-        window.addSubview(container)
-        NSLayoutConstraint.activate([
-            container.leadingAnchor.constraint(equalTo: window.leadingAnchor),
-            container.trailingAnchor.constraint(equalTo: window.trailingAnchor),
-            container.topAnchor.constraint(equalTo: window.topAnchor),
-            container.bottomAnchor.constraint(equalTo: window.bottomAnchor)
-        ])
-        dockOverlayContainer = container
-        return container
+        overlayWindow.rootViewController = rootVC
+        overlayWindow.isHidden = false
+
+        dockOverlayWindow = overlayWindow
+        dockOverlayRootVC = rootVC
+        return rootVC
     }
 
     public func switcherPanelSize(for isCollapsedState: Bool) -> CGSize {
@@ -628,13 +651,22 @@ final class DockOverlayContainerView: UIView {
     }
 
     internal func bringDockHostingViewToFront() {
-        guard let keyWindow = self.keyWindow, let hcView = self.hostingController?.view else { return }
-        let container = ensureOverlayContainer(in: keyWindow)
-        if hcView.superview !== container {
-            container.addSubview(hcView)
+        guard let keyWindow = self.keyWindow,
+              let hc = self.hostingController,
+              let hcView = hc.view,
+              let rootVC = ensureOverlayRootVC(in: keyWindow) else { return }
+        if hc.parent !== rootVC {
+            hc.willMove(toParent: nil)
+            hcView.removeFromSuperview()
+            hc.removeFromParent()
+            rootVC.addChild(hc)
+            rootVC.view.addSubview(hcView)
+            hc.didMove(toParent: rootVC)
+        } else if hcView.superview !== rootVC.view {
+            rootVC.view.addSubview(hcView)
         }
-        container.bringSubviewToFront(hcView)
-        keyWindow.bringSubviewToFront(container)
+        rootVC.view.bringSubviewToFront(hcView)
+        dockOverlayWindow?.isHidden = false
     }
 
     private func updateDockFrame(animated: Bool = true) {
@@ -771,24 +803,31 @@ final class DockOverlayContainerView: UIView {
             let screenBounds = keyWindow.bounds
             let fullscreenMode = Self.isFullscreenSwitcherEnabled
             
-            // If not already in view hierarchy, add it into the pass-through overlay container
-            let container = self.ensureOverlayContainer(in: keyWindow)
-            if hostingController.view.superview !== container {
-                container.addSubview(hostingController.view)
-                if fullscreenMode {
-                    let size = self.switcherPanelSize(for: self.isCollapsed)
-                    let initX = self.switcherTargetX(isOnRightEdge: self.isOnRightEdge, width: size.width, screenWidth: screenBounds.width, isCollapsedState: self.isCollapsed)
-                    let initY = self.clampedSwitcherTargetY(desiredOriginY: nil, panelHeight: size.height, screenHeight: screenBounds.height)
-                    hostingController.view.frame = CGRect(x: initX, y: initY, width: size.width, height: size.height)
-                } else {
-                    let currentDockWidth = self.dockWidth
-                    let initialHeight = Constants.initialDockShowHeight
-                    hostingController.view.frame = CGRect(
-                        x: screenBounds.width - currentDockWidth,
-                        y: (screenBounds.height - initialHeight) / 2,
-                        width: currentDockWidth,
-                        height: initialHeight
-                    )
+            // Attach into the dedicated pass-through overlay window's rootViewController
+            if let rootVC = self.ensureOverlayRootVC(in: keyWindow) {
+                let bounds = rootVC.view.bounds.width > 1 ? rootVC.view.bounds : screenBounds
+                if hostingController.parent !== rootVC {
+                    hostingController.willMove(toParent: nil)
+                    hostingController.view.removeFromSuperview()
+                    hostingController.removeFromParent()
+                    rootVC.addChild(hostingController)
+                    rootVC.view.addSubview(hostingController.view)
+                    hostingController.didMove(toParent: rootVC)
+                    if fullscreenMode {
+                        let size = self.switcherPanelSize(for: self.isCollapsed)
+                        let initX = self.switcherTargetX(isOnRightEdge: self.isOnRightEdge, width: size.width, screenWidth: bounds.width, isCollapsedState: self.isCollapsed)
+                        let initY = self.clampedSwitcherTargetY(desiredOriginY: nil, panelHeight: size.height, screenHeight: bounds.height)
+                        hostingController.view.frame = CGRect(x: initX, y: initY, width: size.width, height: size.height)
+                    } else {
+                        let currentDockWidth = self.dockWidth
+                        let initialHeight = Constants.initialDockShowHeight
+                        hostingController.view.frame = CGRect(
+                            x: bounds.width - currentDockWidth,
+                            y: (bounds.height - initialHeight) / 2,
+                            width: currentDockWidth,
+                            height: initialHeight
+                        )
+                    }
                 }
             }
             
@@ -1747,8 +1786,8 @@ struct SlimEdgeCapsuleView: View {
         ZStack(alignment: dockManager.isOnRightEdge ? .trailing : .leading) {
             Color.clear
             Capsule()
-                .fill(Color.primary.opacity(isPressed ? 0.55 : 0.35))
-                .frame(width: 6, height: 46)
+                .fill(Color.white.opacity(isPressed ? 0.85 : 0.55))
+                .frame(width: 6, height: 48)
                 .modifier { content in
                     if #available(iOS 26.0, *), SharedModel.isLiquidGlassEnabled {
                         content.glassEffect(.regular, in: Capsule())
@@ -1758,9 +1797,9 @@ struct SlimEdgeCapsuleView: View {
                 }
                 .overlay(
                     Capsule()
-                        .stroke(Color.white.opacity(isPressed ? 0.85 : 0.6), lineWidth: 0.75)
+                        .stroke(Color.black.opacity(isPressed ? 0.55 : 0.35), lineWidth: 1.0)
                 )
-                .shadow(color: .black.opacity(0.28), radius: 3, x: 0, y: 1)
+                .shadow(color: .black.opacity(0.45), radius: 3, x: 0, y: 1)
                 .scaleEffect(isPressed ? 1.08 : 1.0)
                 .padding(dockManager.isOnRightEdge ? .trailing : .leading, 3)
         }

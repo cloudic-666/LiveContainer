@@ -8,6 +8,9 @@
 #include "AppSceneViewController.h"
 #include "DecoratedAppSceneViewController.h"
 #include "../../LiveContainer/utils.h"
+@import AVFoundation;
+
+static void *kNativePiPObserverContext = &kNativePiPObserverContext;
 
 API_AVAILABLE(ios(16.0))
 @interface PiPManager()
@@ -17,6 +20,19 @@ API_AVAILABLE(ios(16.0))
 @property(nonatomic) AppSceneViewController* displayingVC;
 @property(nonatomic, assign) BOOL landscapeVideoMode;
 @property(nonatomic, weak) CALayer *observedBoundsLayer;
+
+// Native AVPlayer PiP relay properties
+@property(nonatomic, strong) AVPlayer *nativePlayer;
+@property(nonatomic, strong) AVPlayerItem *nativePlayerItem;
+@property(nonatomic, strong) AVPlayerLayer *nativePlayerLayer;
+@property(nonatomic, strong) UIView *nativePlayerHostView;
+@property(nonatomic, strong) AVPictureInPictureController *nativePiPController;
+@property(nonatomic, strong) NSTimer *nativePiPRetryTimer;
+@property(nonatomic, assign) NSInteger nativePiPRetryCount;
+@property(nonatomic, assign) BOOL nativePiPStartAttempted;
+@property(nonatomic, assign) BOOL nativePiPShouldResumeOnStop;
+@property(nonatomic, assign) double nativePiPInitialTime;
+@property(nonatomic, assign) float nativePiPTargetRate;
 @end
 
 
@@ -35,7 +51,224 @@ static PiPManager* sharedInstance = nil;
 }
 
 - (BOOL)isPiP {
-    return self.pipController.isPictureInPictureActive;
+    return self.pipController.isPictureInPictureActive || self.nativePiPController.isPictureInPictureActive;
+}
+
+- (BOOL)isNativeMediaPiPActive {
+    return self.nativePiPController != nil && (self.nativePiPController.isPictureInPictureActive || self.nativePlayer != nil);
+}
+
+- (UIWindow *)activeHostWindow {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        if (ws.activationState == UISceneActivationStateForegroundActive) {
+            for (UIWindow *w in ws.windows) {
+                if (w.isKeyWindow) return w;
+            }
+            if (ws.windows.firstObject) return ws.windows.firstObject;
+        }
+    }
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if ([scene isKindOfClass:UIWindowScene.class]) {
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            if (ws.windows.firstObject) return ws.windows.firstObject;
+        }
+    }
+    return nil;
+}
+
+- (void)cleanupNativeMediaPiPWithSync:(BOOL)shouldSync resumeGuest:(BOOL)resumeGuest {
+    [self.nativePiPRetryTimer invalidate];
+    self.nativePiPRetryTimer = nil;
+
+    double syncTime = self.nativePiPInitialTime;
+    if (self.nativePlayer) {
+        CMTime cur = self.nativePlayer.currentTime;
+        if (CMTIME_IS_NUMERIC(cur)) {
+            double sec = CMTimeGetSeconds(cur);
+            if (isfinite(sec) && sec >= 0) {
+                syncTime = sec;
+            }
+        }
+    }
+
+    if (self.nativePiPController) {
+        @try {
+            [self.nativePiPController removeObserver:self forKeyPath:@"pictureInPicturePossible" context:kNativePiPObserverContext];
+        } @catch (__unused NSException *e) {}
+    }
+    if (self.nativePlayerItem) {
+        @try {
+            [self.nativePlayerItem removeObserver:self forKeyPath:@"status" context:kNativePiPObserverContext];
+        } @catch (__unused NSException *e) {}
+    }
+
+    [self.nativePlayer pause];
+    [self.nativePlayer replaceCurrentItemWithPlayerItem:nil];
+    [self.nativePlayerLayer removeFromSuperlayer];
+    [self.nativePlayerHostView removeFromSuperview];
+
+    self.nativePiPController.delegate = nil;
+    self.nativePiPController = nil;
+    self.nativePlayerLayer = nil;
+    self.nativePlayerHostView = nil;
+    self.nativePlayerItem = nil;
+    self.nativePlayer = nil;
+    self.nativePiPStartAttempted = NO;
+    self.nativePiPShouldResumeOnStop = NO;
+    self.nativePiPRetryCount = 0;
+
+    if (shouldSync) {
+        NSDictionary *syncPayload = @{
+            @"time": @(syncTime),
+            @"shouldResume": @(resumeGuest),
+            @"ts": @([[NSDate date] timeIntervalSince1970])
+        };
+        [NSUserDefaults.lcSharedDefaults setObject:syncPayload forKey:@"LCGuestMediaRelaySync"];
+        [NSUserDefaults.lcSharedDefaults synchronize];
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFSTR("com.livecontainer.guest.mediaRelaySync"),
+            NULL,
+            NULL,
+            true
+        );
+    }
+}
+
+- (void)stopNativeMediaPiP {
+    if (self.nativePiPController.isPictureInPictureActive) {
+        [self.nativePiPController stopPictureInPicture];
+    } else if (self.nativePlayer != nil) {
+        [self cleanupNativeMediaPiPWithSync:YES resumeGuest:YES];
+    }
+}
+
+- (void)tryStartNativeMediaPiPIfReady {
+    if (!self.nativePiPController || !self.nativePlayer || self.nativePiPStartAttempted) {
+        return;
+    }
+    if (self.nativePiPController.isPictureInPictureActive) {
+        self.nativePiPStartAttempted = YES;
+        [self.nativePiPRetryTimer invalidate];
+        self.nativePiPRetryTimer = nil;
+        return;
+    }
+    if (self.nativePlayerItem.status == AVPlayerItemStatusFailed) {
+        NSLog(@"[LiveContainer] Native PiP item failed: %@", self.nativePlayerItem.error);
+        [self cleanupNativeMediaPiPWithSync:YES resumeGuest:YES];
+        return;
+    }
+    if (self.nativePiPController.isPictureInPicturePossible && self.nativePlayerItem.status == AVPlayerItemStatusReadyToPlay) {
+        self.nativePiPStartAttempted = YES;
+        [self.nativePiPRetryTimer invalidate];
+        self.nativePiPRetryTimer = nil;
+        [self.nativePiPController startPictureInPicture];
+        return;
+    }
+    self.nativePiPRetryCount += 1;
+    if (self.nativePiPRetryCount >= 24) {
+        NSLog(@"[LiveContainer] Native PiP timed out waiting for ready state");
+        [self cleanupNativeMediaPiPWithSync:YES resumeGuest:YES];
+    }
+}
+
+- (void)startNativeMediaPiPWithURL:(NSString *)urlString
+                           headers:(NSDictionary<NSString *, NSString *> *)headers
+                         startTime:(double)startTime
+                              rate:(float)rate {
+    if (urlString.length == 0) return;
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (!url) return;
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        // 停掉任何已有画中画
+        if (self.pipController.isPictureInPictureActive) {
+            [self.pipController stopPictureInPicture];
+        }
+        [self cleanupNativeMediaPiPWithSync:NO resumeGuest:NO];
+
+        if (![AVPictureInPictureController isPictureInPictureSupported]) {
+            [self cleanupNativeMediaPiPWithSync:YES resumeGuest:YES];
+            return;
+        }
+
+        NSError *audioError = nil;
+        [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:&audioError];
+        [[AVAudioSession sharedInstance] setActive:YES error:&audioError];
+
+        NSDictionary *options = nil;
+        if ([headers isKindOfClass:NSDictionary.class] && headers.count > 0) {
+            options = @{@"AVURLAssetHTTPHeaderFieldsKey": headers};
+        }
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:options];
+        AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
+        AVPlayer *player = [AVPlayer playerWithPlayerItem:item];
+        player.allowsExternalPlayback = NO;
+        player.preventsDisplaySleepDuringVideoPlayback = YES;
+
+        UIWindow *hostWindow = [self activeHostWindow];
+        if (!hostWindow) {
+            [self cleanupNativeMediaPiPWithSync:YES resumeGuest:YES];
+            return;
+        }
+
+        UIView *hostView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 16, 9)];
+        hostView.backgroundColor = UIColor.clearColor;
+        hostView.alpha = 0.01;
+        hostView.userInteractionEnabled = NO;
+        hostView.clipsToBounds = YES;
+        [hostWindow addSubview:hostView];
+
+        AVPlayerLayer *layer = [AVPlayerLayer playerLayerWithPlayer:player];
+        layer.frame = hostView.bounds;
+        layer.videoGravity = AVLayerVideoGravityResizeAspect;
+        [hostView.layer addSublayer:layer];
+
+        AVPictureInPictureController *pip = [[AVPictureInPictureController alloc] initWithPlayerLayer:layer];
+        if (!pip) {
+            [hostView removeFromSuperview];
+            [self cleanupNativeMediaPiPWithSync:YES resumeGuest:YES];
+            return;
+        }
+        pip.delegate = self;
+        pip.canStartPictureInPictureAutomaticallyFromInline = YES;
+
+        self.nativePlayer = player;
+        self.nativePlayerItem = item;
+        self.nativePlayerLayer = layer;
+        self.nativePlayerHostView = hostView;
+        self.nativePiPController = pip;
+        self.nativePiPInitialTime = (isfinite(startTime) && startTime > 0) ? startTime : 0;
+        self.nativePiPTargetRate = (isfinite(rate) && rate > 0.1f && rate <= 4.0f) ? rate : 1.0f;
+        self.nativePiPStartAttempted = NO;
+        self.nativePiPShouldResumeOnStop = NO;
+        self.nativePiPRetryCount = 0;
+
+        [pip addObserver:self forKeyPath:@"pictureInPicturePossible" options:NSKeyValueObservingOptionNew context:kNativePiPObserverContext];
+        [item addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionNew context:kNativePiPObserverContext];
+
+        float targetRate = self.nativePiPTargetRate;
+        if (self.nativePiPInitialTime > 0.5) {
+            CMTime seekTarget = CMTimeMakeWithSeconds(self.nativePiPInitialTime, 600);
+            [player seekToTime:seekTarget toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(__unused BOOL finished) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (self.nativePlayer == player) {
+                        [player playImmediatelyAtRate:targetRate];
+                        [self tryStartNativeMediaPiPIfReady];
+                    }
+                });
+            }];
+        } else {
+            [player playImmediatelyAtRate:targetRate];
+        }
+
+        __weak typeof(self) weakSelf = self;
+        self.nativePiPRetryTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(__unused NSTimer * _Nonnull timer) {
+            [weakSelf tryStartNativeMediaPiPIfReady];
+        }];
+    });
 }
 
 - (BOOL)isPiPWithVC:(AppSceneViewController*)vc {
@@ -115,6 +348,9 @@ static PiPManager* sharedInstance = nil;
 
 // PIP delegate
 - (void)pictureInPictureControllerWillStartPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
+    if (pictureInPictureController == self.nativePiPController) {
+        return;
+    }
     [self.displayingDecoratedVC minimizeWindowPiP];
     if(self.displayingVC.usesHostingControllerAPI) {
         self.pipVideoCallContentView.frame = CGRectMake(0, 0, self.displayingVC.view.bounds.size.width, self.displayingVC.view.bounds.size.height);
@@ -142,12 +378,29 @@ static PiPManager* sharedInstance = nil;
     
 }
 
+- (void)pictureInPictureController:(AVPictureInPictureController *)pictureInPictureController restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:(void (^)(BOOL))completionHandler {
+    if (pictureInPictureController == self.nativePiPController) {
+        self.nativePiPShouldResumeOnStop = YES;
+        completionHandler(YES);
+        return;
+    }
+    completionHandler(YES);
+}
+
 - (void)pictureInPictureControllerWillStopPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
+    if (pictureInPictureController == self.nativePiPController) {
+        return;
+    }
     self.displayingVC.shouldIgnoreSceneUpdates = NO;
     [self.displayingDecoratedVC unminimizeWindowPiP];
 }
 
 - (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
+    if (pictureInPictureController == self.nativePiPController) {
+        BOOL resume = self.nativePiPShouldResumeOnStop;
+        [self cleanupNativeMediaPiPWithSync:YES resumeGuest:resume];
+        return;
+    }
     [self removeBoundsObserver];
     [self.displayingVC.view insertSubview:self.displayingVC.contentView atIndex:0];
     [self.displayingVC setBackgroundNotificationEnabled:true];
@@ -163,11 +416,25 @@ static PiPManager* sharedInstance = nil;
 }
 
 - (void)pictureInPictureController:(AVPictureInPictureController *)pictureInPictureController failedToStartPictureInPictureWithError:(NSError *)error {
+    if (pictureInPictureController == self.nativePiPController) {
+        NSLog(@"[LiveContainer] Native PiP failed: %@", error.description);
+        [self cleanupNativeMediaPiPWithSync:YES resumeGuest:YES];
+        return;
+    }
     [self removeBoundsObserver];
     NSLog(@"%@", error.description);
 }
 
 - (void)observeValueForKeyPath:(NSString*)keyPath ofObject:(NSObject*)object change:(NSDictionary<NSString *,id> *) change context:(void *) context {
+    if (context == kNativePiPObserverContext) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self tryStartNativeMediaPiPIfReady];
+        });
+        return;
+    }
+    if (object != self.observedBoundsLayer) {
+        return;
+    }
     CGRect rect = [change[@"new"] CGRectValue];
     CGFloat contentW = self.displayingVC.contentView.bounds.size.width;
     CGFloat contentH = self.displayingVC.contentView.bounds.size.height;

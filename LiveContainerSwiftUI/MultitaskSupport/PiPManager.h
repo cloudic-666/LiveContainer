@@ -19,5 +19,11 @@ API_AVAILABLE(ios(16.0))
 - (void)stopPiP;
 - (void)startPiPWithVC:(AppSceneViewController*)vc;
 - (void)startPiPWithVC:(AppSceneViewController*)vc landscapeVideo:(BOOL)landscapeVideo;
+- (BOOL)isNativeMediaPiPActive;
+- (void)stopNativeMediaPiP;
+- (void)startNativeMediaPiPWithURL:(NSString *)urlString
+                           headers:(NSDictionary<NSString *, NSString *> *)headers
+                         startTime:(double)startTime
+                              rate:(float)rate;
 
 @end

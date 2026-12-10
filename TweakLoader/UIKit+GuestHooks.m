@@ -1,9 +1,14 @@
 @import UIKit;
+@import AVFoundation;
+@import AVKit;
+@import CoreMedia;
 #import "LCSharedUtils.h"
 #import "UIKitPrivate.h"
 #import "../LiveContainer/utils.h"
 #import <LocalAuthentication/LocalAuthentication.h>
 #import "Localization.h"
+
+static void LCHostBridgeSetupIfNeeded(void);
 
 UIInterfaceOrientation LCOrientationLock = UIInterfaceOrientationUnknown;
 NSMutableArray<NSString*>* LCSupportedUrlSchemes = nil;
@@ -19,6 +24,7 @@ static void UIKitGuestHooksInit() {
     swizzle(UIApplication.class, @selector(setDelegate:), @selector(hook_setDelegate:));
     swizzle(UIScene.class, @selector(scene:didReceiveActions:fromTransitionContext:), @selector(hook_scene:didReceiveActions:fromTransitionContext:));
     swizzle(UIScene.class, @selector(openURL:options:completionHandler:), @selector(hook_openURL:options:completionHandler:));
+    LCHostBridgeSetupIfNeeded();
     NSInteger LCOrientationLockDirection = [NSUserDefaults.guestAppInfo[@"LCOrientationLock"] integerValue];
     if(LCOrientationLockDirection != 0 && [UIDevice.currentDevice userInterfaceIdiom] == UIUserInterfaceIdiomPhone) {
         switch (LCOrientationLockDirection) {
@@ -777,3 +783,266 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
     }
 }
 @end
+
+#pragma mark - Host Bridge (Orientation Proxy + Native PiP Media Relay)
+
+static const void *kLCAssetHeadersAssocKey = &kLCAssetHeadersAssocKey;
+static __weak AVPlayer *gLCLastActiveAVPlayer = nil;
+static __weak AVPlayer *gLCRelayedAVPlayer = nil;
+static double gLCLastHandledSyncTS = 0;
+
+static void LCPostHostOrientationMask(UIInterfaceOrientationMask mask) {
+    if (mask == 0) return;
+    [NSUserDefaults.lcSharedDefaults setInteger:(NSInteger)mask forKey:@"LCHostRequestedOrientationMask"];
+    [NSUserDefaults.lcSharedDefaults setDouble:[[NSDate date] timeIntervalSince1970] forKey:@"LCHostRequestedOrientationTS"];
+    [NSUserDefaults.lcSharedDefaults synchronize];
+    CFNotificationCenterPostNotification(
+        CFNotificationCenterGetDarwinNotifyCenter(),
+        CFSTR("com.livecontainer.host.requestOrientation"),
+        NULL,
+        NULL,
+        true
+    );
+}
+
+static BOOL LCTryRelayPlayerToHostPiP(AVPlayer *player) {
+    if (!player) return NO;
+    AVAsset *asset = player.currentItem.asset;
+    if (![asset isKindOfClass:AVURLAsset.class]) return NO;
+    AVURLAsset *urlAsset = (AVURLAsset *)asset;
+    NSURL *url = urlAsset.URL;
+    NSString *scheme = url.scheme.lowercaseString;
+    if (!url.absoluteString.length || (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"])) {
+        return NO;
+    }
+
+    double curTime = 0;
+    CMTime ct = player.currentTime;
+    if (CMTIME_IS_NUMERIC(ct)) {
+        double sec = CMTimeGetSeconds(ct);
+        if (isfinite(sec) && sec > 0) {
+            curTime = sec;
+        }
+    }
+    float rate = player.rate;
+    if (!isfinite(rate) || rate < 0.1f || rate > 4.0f) {
+        rate = 1.0f;
+    }
+
+    NSDictionary *headers = objc_getAssociatedObject(urlAsset, kLCAssetHeadersAssocKey);
+    NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"url": url.absoluteString,
+        @"time": @(curTime),
+        @"rate": @(rate),
+        @"ts": @([[NSDate date] timeIntervalSince1970])
+    }];
+    if ([headers isKindOfClass:NSDictionary.class] && headers.count > 0) {
+        payload[@"headers"] = headers;
+    }
+
+    @synchronized(AVPlayer.class) {
+        gLCRelayedAVPlayer = player;
+    }
+    [player pause];
+
+    [NSUserDefaults.lcSharedDefaults setObject:payload forKey:@"LCHostMediaRelayPayload"];
+    [NSUserDefaults.lcSharedDefaults synchronize];
+    CFNotificationCenterPostNotification(
+        CFNotificationCenterGetDarwinNotifyCenter(),
+        CFSTR("com.livecontainer.host.startNativePiP"),
+        NULL,
+        NULL,
+        true
+    );
+    return YES;
+}
+
+static void LCGuestRequestMediaRelayCallback(CFNotificationCenterRef center, void *observer, CFNotificationName name, const void *object, CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        AVPlayer *player = nil;
+        @synchronized(AVPlayer.class) {
+            player = gLCLastActiveAVPlayer;
+        }
+        if (!LCTryRelayPlayerToHostPiP(player)) {
+            NSDictionary *payload = @{
+                @"unavailable": @YES,
+                @"ts": @([[NSDate date] timeIntervalSince1970])
+            };
+            [NSUserDefaults.lcSharedDefaults setObject:payload forKey:@"LCHostMediaRelayPayload"];
+            [NSUserDefaults.lcSharedDefaults synchronize];
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                CFSTR("com.livecontainer.host.startNativePiP"),
+                NULL,
+                NULL,
+                true
+            );
+        }
+    });
+}
+
+static void LCGuestMediaRelaySyncCallback(CFNotificationCenterRef center, void *observer, CFNotificationName name, const void *object, CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSDictionary *sync = [NSUserDefaults.lcSharedDefaults dictionaryForKey:@"LCGuestMediaRelaySync"];
+        if (![sync isKindOfClass:NSDictionary.class]) return;
+        double ts = [sync[@"ts"] doubleValue];
+        if (ts > 0 && ts == gLCLastHandledSyncTS) return;
+        gLCLastHandledSyncTS = ts;
+
+        AVPlayer *player = nil;
+        @synchronized(AVPlayer.class) {
+            player = gLCRelayedAVPlayer ?: gLCLastActiveAVPlayer;
+        }
+        if (!player) return;
+
+        double targetSec = [sync[@"time"] doubleValue];
+        BOOL shouldResume = [sync[@"shouldResume"] boolValue];
+        if (isfinite(targetSec) && targetSec >= 0) {
+            CMTime targetTime = CMTimeMakeWithSeconds(targetSec, 600);
+            [player seekToTime:targetTime toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(__unused BOOL finished) {
+                if (shouldResume) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [player play];
+                    });
+                }
+            }];
+        } else if (shouldResume) {
+            [player play];
+        }
+    });
+}
+
+@implementation UIWindowScene (LCHostBridge)
+- (void)hook_lc_requestGeometryUpdateWithPreferences:(UIWindowSceneGeometryPreferences *)geometryPreferences errorHandler:(void (^)(NSError * _Nonnull))errorHandler API_AVAILABLE(ios(16.0)) {
+    if (NSUserDefaults.isLiveProcess && [geometryPreferences isKindOfClass:UIWindowSceneGeometryPreferencesIOS.class]) {
+        UIWindowSceneGeometryPreferencesIOS *iosPref = (UIWindowSceneGeometryPreferencesIOS *)geometryPreferences;
+        if (iosPref.interfaceOrientations != 0) {
+            LCPostHostOrientationMask(iosPref.interfaceOrientations);
+            // 仍调原方法以兼容内部状态，但屏蔽多任务扩展下系统的“窗口模式不允许旋转”报错
+            [self hook_lc_requestGeometryUpdateWithPreferences:geometryPreferences errorHandler:^(__unused NSError * _Nonnull error) {
+            }];
+            return;
+        }
+    }
+    [self hook_lc_requestGeometryUpdateWithPreferences:geometryPreferences errorHandler:errorHandler];
+}
+@end
+
+@implementation UIDevice (LCHostBridge)
+- (void)hook_lc_setValue:(id)value forKey:(NSString *)key {
+    if (NSUserDefaults.isLiveProcess && [key isEqualToString:@"orientation"] && [value respondsToSelector:@selector(integerValue)]) {
+        UIInterfaceOrientation orientation = (UIInterfaceOrientation)[value integerValue];
+        UIInterfaceOrientationMask mask = 0;
+        switch (orientation) {
+            case UIInterfaceOrientationPortrait:
+                mask = UIInterfaceOrientationMaskPortrait;
+                break;
+            case UIInterfaceOrientationLandscapeLeft:
+                mask = UIInterfaceOrientationMaskLandscapeLeft;
+                break;
+            case UIInterfaceOrientationLandscapeRight:
+                mask = UIInterfaceOrientationMaskLandscapeRight;
+                break;
+            case UIInterfaceOrientationPortraitUpsideDown:
+                mask = UIInterfaceOrientationMaskPortraitUpsideDown;
+                break;
+            default:
+                break;
+        }
+        if (mask != 0) {
+            LCPostHostOrientationMask(mask);
+        }
+    }
+    [self hook_lc_setValue:value forKey:key];
+}
+@end
+
+@implementation AVURLAsset (LCHostBridge)
+- (instancetype)hook_lc_initWithURL:(NSURL *)URL options:(NSDictionary<NSString *,id> *)options {
+    id instance = [self hook_lc_initWithURL:URL options:options];
+    if (instance && [options isKindOfClass:NSDictionary.class]) {
+        id headers = options[@"AVURLAssetHTTPHeaderFieldsKey"];
+        if ([headers isKindOfClass:NSDictionary.class] && [headers count] > 0) {
+            objc_setAssociatedObject(instance, kLCAssetHeadersAssocKey, [headers copy], OBJC_ASSOCIATION_COPY_NONATOMIC);
+        }
+    }
+    return instance;
+}
+@end
+
+@implementation AVPlayer (LCHostBridge)
+- (void)hook_lc_play {
+    if (NSUserDefaults.isLiveProcess) {
+        @synchronized(AVPlayer.class) {
+            gLCLastActiveAVPlayer = self;
+        }
+    }
+    [self hook_lc_play];
+}
+
+- (void)hook_lc_setRate:(float)rate {
+    if (NSUserDefaults.isLiveProcess && rate > 0.01f) {
+        @synchronized(AVPlayer.class) {
+            gLCLastActiveAVPlayer = self;
+        }
+    }
+    [self hook_lc_setRate:rate];
+}
+
+- (void)hook_lc_playImmediatelyAtRate:(float)rate {
+    if (NSUserDefaults.isLiveProcess && rate > 0.01f) {
+        @synchronized(AVPlayer.class) {
+            gLCLastActiveAVPlayer = self;
+        }
+    }
+    [self hook_lc_playImmediatelyAtRate:rate];
+}
+@end
+
+@implementation AVPictureInPictureController (LCHostBridge)
+- (void)hook_lc_startPictureInPicture {
+    if (NSUserDefaults.isLiveProcess) {
+        AVPlayer *player = self.playerLayer.player;
+        if (!player) {
+            @synchronized(AVPlayer.class) {
+                player = gLCLastActiveAVPlayer;
+            }
+        }
+        if (LCTryRelayPlayerToHostPiP(player)) {
+            return;
+        }
+    }
+    [self hook_lc_startPictureInPicture];
+}
+@end
+
+static void LCHostBridgeSetupIfNeeded(void) {
+    if (!NSUserDefaults.isLiveProcess) return;
+    if (@available(iOS 16.0, *)) {
+        swizzle(UIWindowScene.class, @selector(requestGeometryUpdateWithPreferences:errorHandler:), @selector(hook_lc_requestGeometryUpdateWithPreferences:errorHandler:));
+    }
+    swizzle(UIDevice.class, @selector(setValue:forKey:), @selector(hook_lc_setValue:forKey:));
+    swizzle(AVURLAsset.class, @selector(initWithURL:options:), @selector(hook_lc_initWithURL:options:));
+    swizzle(AVPlayer.class, @selector(play), @selector(hook_lc_play));
+    swizzle(AVPlayer.class, @selector(setRate:), @selector(hook_lc_setRate:));
+    swizzle(AVPlayer.class, @selector(playImmediatelyAtRate:), @selector(hook_lc_playImmediatelyAtRate:));
+    swizzle(AVPictureInPictureController.class, @selector(startPictureInPicture), @selector(hook_lc_startPictureInPicture));
+
+    CFNotificationCenterRef darwinCenter = CFNotificationCenterGetDarwinNotifyCenter();
+    CFNotificationCenterAddObserver(
+        darwinCenter,
+        NULL,
+        LCGuestRequestMediaRelayCallback,
+        CFSTR("com.livecontainer.guest.requestMediaRelay"),
+        NULL,
+        CFNotificationSuspensionBehaviorDeliverImmediately
+    );
+    CFNotificationCenterAddObserver(
+        darwinCenter,
+        NULL,
+        LCGuestMediaRelaySyncCallback,
+        CFSTR("com.livecontainer.guest.mediaRelaySync"),
+        NULL,
+        CFNotificationSuspensionBehaviorDeliverImmediately
+    );
+}

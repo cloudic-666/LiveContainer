@@ -125,6 +125,53 @@ class AppInfoProvider {
     }
 }
 
+// MARK: - Pass-through Overlay Container (auto-tracks rotation & safeArea)
+@available(iOS 16.0, *)
+final class DockOverlayContainerView: UIView {
+    var onLayoutChange: (() -> Void)?
+    private var lastBounds: CGRect = .zero
+    private var lastSafeArea: UIEdgeInsets = .zero
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        for subview in subviews.reversed() {
+            guard !subview.isHidden, subview.alpha > 0.01, subview.isUserInteractionEnabled else { continue }
+            let converted = convert(point, to: subview)
+            if let hit = subview.hitTest(converted, with: event) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        notifyIfGeometryChanged()
+    }
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        notifyIfGeometryChanged()
+    }
+
+    private func notifyIfGeometryChanged() {
+        if bounds != lastBounds || safeAreaInsets != lastSafeArea {
+            lastBounds = bounds
+            lastSafeArea = safeAreaInsets
+            onLayoutChange?()
+        }
+    }
+}
+
 // MARK: - MultitaskDockView Manager
 @available(iOS 16.0, *)
 @objc public class MultitaskDockManager: NSObject, ObservableObject {
@@ -148,7 +195,9 @@ class AppInfoProvider {
     @Published var recentAppUUIDs: [String] = []
     @Published var isOnRightEdge: Bool = true
     private var activeEdgeGestures: [UIScreenEdgePanGestureRecognizer] = []
-    private var windowBoundsObservation: NSKeyValueObservation?
+    private var dockOverlayContainer: DockOverlayContainerView?
+    private var pendingPanelPiPFallbackWorkItem: DispatchWorkItem?
+    private var lastHandledPiPTimestamp: Double = 0
 
     @objc public var windowHostingView = VirtualWindowsHostView()
     internal var hostingController: UIHostingController<AnyView>?
@@ -284,18 +333,30 @@ class AppInfoProvider {
     }
 
     public var keyWindow: UIWindow? {
-        (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.windows.first
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        return activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
     }
 
     public var safeAreaInsets: UIEdgeInsets {
+        if let container = dockOverlayContainer, container.window != nil {
+            return container.safeAreaInsets
+        }
         if #available(iOS 11.0, *) {
             return keyWindow?.safeAreaInsets ?? .zero
         }
         return .zero
     }
 
+    private var currentScreenBounds: CGRect {
+        if let container = dockOverlayContainer, container.bounds.width > 1, container.bounds.height > 1 {
+            return container.bounds
+        }
+        return keyWindow?.bounds ?? UIScreen.main.bounds
+    }
+
     private var safeAreaHeight: CGFloat {
-        keyWindow!.bounds.height - safeAreaInsets.top - safeAreaInsets.bottom
+        currentScreenBounds.height - safeAreaInsets.top - safeAreaInsets.bottom
     }
     
     override init() {
@@ -318,25 +379,47 @@ class AppInfoProvider {
             name: UIDevice.orientationDidChangeNotification,
             object: nil
         )
-        // 监听窗口 bounds 变化：代码强制旋转时物理重力未变，UIDevice 通知不触发，靠 KVO 保证横屏侧边条不掉出屏幕
-        windowBoundsObservation = keyWindow?.observe(\.bounds, options: [.new]) { [weak self] _, _ in
-            DispatchQueue.main.async {
-                guard let self, self.isVisible else { return }
-                self.updateDockFrame(animated: false)
-            }
-        }
+        registerHostBridgeObservers()
     }
     
     deinit {
-        windowBoundsObservation?.invalidate()
+        CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque())
         NotificationCenter.default.removeObserver(self)
         NotificationCenter.default.removeObserver(self, name: UIDevice.orientationDidChangeNotification, object: nil)
     }
 
-    public func toggleHostOrientation() {
+    private func registerHostBridgeObservers() {
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let observer = Unmanaged.passUnretained(self).toOpaque()
+        CFNotificationCenterAddObserver(
+            center,
+            observer,
+            { _, _, _, _, _ in
+                DispatchQueue.main.async {
+                    MultitaskDockManager.shared.handleGuestOrientationRequest()
+                }
+            },
+            "com.livecontainer.host.requestOrientation" as CFString,
+            nil,
+            .deliverImmediately
+        )
+        CFNotificationCenterAddObserver(
+            center,
+            observer,
+            { _, _, _, _, _ in
+                DispatchQueue.main.async {
+                    MultitaskDockManager.shared.handleGuestNativePiPRequest()
+                }
+            },
+            "com.livecontainer.host.startNativePiP" as CFString,
+            nil,
+            .deliverImmediately
+        )
+    }
+
+    private func applyHostOrientationMask(_ target: UIInterfaceOrientationMask) {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else { return }
-        let target: UIInterfaceOrientationMask = scene.interfaceOrientation.isLandscape ? .portrait : .landscapeRight
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { error in
             NSLog("[LiveContainer] Host rotate error: %@", error.localizedDescription)
         }
@@ -348,11 +431,92 @@ class AppInfoProvider {
         }
     }
 
-    public func toggleActiveAppVideoPiP() {
+    private func handleGuestOrientationRequest() {
+        let defaults = LCUtils.appGroupUserDefault
+        let rawMask = defaults.integer(forKey: "LCHostRequestedOrientationMask")
+        guard rawMask != 0 else { return }
+        let requested = UIInterfaceOrientationMask(rawValue: UInt(rawMask))
+        let target: UIInterfaceOrientationMask
+        if requested == .portrait {
+            target = .portrait
+        } else if requested == .landscapeLeft {
+            target = .landscapeLeft
+        } else if requested == .landscapeRight {
+            target = .landscapeRight
+        } else if requested.contains(.landscapeRight) && !requested.contains(.portrait) {
+            target = .landscapeRight
+        } else if requested.contains(.landscapeLeft) && !requested.contains(.portrait) {
+            target = .landscapeLeft
+        } else {
+            target = requested
+        }
+        applyHostOrientationMask(target)
+    }
+
+    private func handleGuestNativePiPRequest() {
+        pendingPanelPiPFallbackWorkItem?.cancel()
+        pendingPanelPiPFallbackWorkItem = nil
+
+        let defaults = LCUtils.appGroupUserDefault
+        guard let payload = defaults.dictionary(forKey: "LCHostMediaRelayPayload") else { return }
+        let ts = payload["ts"] as? Double ?? 0
+        if ts > 0 && ts == lastHandledPiPTimestamp {
+            return
+        }
+        lastHandledPiPTimestamp = ts
+
+        if let unavailable = payload["unavailable"] as? Bool, unavailable {
+            fallbackToActiveAppVideoPiP()
+            return
+        }
+
+        guard let urlStr = payload["url"] as? String, !urlStr.isEmpty else {
+            fallbackToActiveAppVideoPiP()
+            return
+        }
+        let headers = payload["headers"] as? [String: String]
+        let startTime = payload["time"] as? Double ?? 0
+        let rate = (payload["rate"] as? NSNumber)?.floatValue ?? 1.0
+        PiPManager.shared().startNativeMediaPiP(withURL: urlStr, headers: headers, startTime: startTime, rate: rate)
+        collapseSwitcher()
+    }
+
+    private func fallbackToActiveAppVideoPiP() {
         let targetApp = apps.first(where: { $0.appUUID == activeAppUUID }) ?? apps.first
         guard let app = targetApp,
               let vc = app.view?._viewDelegate() as? DecoratedAppSceneViewController else { return }
         vc.toggleVideoPiP()
+        collapseSwitcher()
+    }
+
+    public func toggleHostOrientation() {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else { return }
+        let target: UIInterfaceOrientationMask = scene.interfaceOrientation.isLandscape ? .portrait : .landscapeRight
+        applyHostOrientationMask(target)
+    }
+
+    public func toggleActiveAppVideoPiP() {
+        if PiPManager.shared().isNativeMediaPiPActive() {
+            PiPManager.shared().stopNativeMediaPiP()
+            collapseSwitcher()
+            return
+        }
+        // 优先请子进程通过 Host Bridge 交出当前 AVPlayer 流，以弹出带暂停/快进控键的原生 PiP；
+        // 若当前并非 AVPlayer 视频页面，0.45 秒后自动优雅降级为 16:9 画面裁切小窗
+        pendingPanelPiPFallbackWorkItem?.cancel()
+        let fallback = DispatchWorkItem { [weak self] in
+            self?.fallbackToActiveAppVideoPiP()
+        }
+        pendingPanelPiPFallbackWorkItem = fallback
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName("com.livecontainer.guest.requestMediaRelay" as CFString),
+            nil,
+            nil,
+            true
+        )
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: fallback)
         collapseSwitcher()
     }
 
@@ -390,7 +554,7 @@ class AppInfoProvider {
                 .environmentObject(self))
             
             self.hostingController = UIHostingController(rootView: dockView)
-            self.hostingController?.view.autoresizingMask = [.flexibleTopMargin, .flexibleLeftMargin, .flexibleRightMargin, .flexibleBottomMargin]
+            self.hostingController?.view.autoresizingMask = []
             self.hostingController?.view.backgroundColor = .clear
         }
         if Thread.isMainThread {
@@ -398,6 +562,30 @@ class AppInfoProvider {
         } else {
             DispatchQueue.main.async(execute: createView)
         }
+    }
+
+    private func ensureOverlayContainer(in window: UIWindow) -> DockOverlayContainerView {
+        if let existing = dockOverlayContainer, existing.superview === window {
+            return existing
+        }
+        dockOverlayContainer?.removeFromSuperview()
+        let container = DockOverlayContainerView(frame: window.bounds)
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.onLayoutChange = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.isVisible else { return }
+                self.updateDockFrame(animated: false)
+            }
+        }
+        window.addSubview(container)
+        NSLayoutConstraint.activate([
+            container.leadingAnchor.constraint(equalTo: window.leadingAnchor),
+            container.trailingAnchor.constraint(equalTo: window.trailingAnchor),
+            container.topAnchor.constraint(equalTo: window.topAnchor),
+            container.bottomAnchor.constraint(equalTo: window.bottomAnchor)
+        ])
+        dockOverlayContainer = container
+        return container
     }
 
     public func switcherPanelSize(for isCollapsedState: Bool) -> CGSize {
@@ -415,19 +603,19 @@ class AppInfoProvider {
     public func switcherTargetX(isOnRightEdge: Bool, width: CGFloat, screenWidth: CGFloat, isCollapsedState: Bool) -> CGFloat {
         let safeInsets = self.safeAreaInsets
         let edgeInset: CGFloat = isCollapsedState ? 0.0 : 8.0
+        var ans: CGFloat
         if isOnRightEdge {
-            var ans = screenWidth - width - edgeInset
+            ans = screenWidth - width - edgeInset
             if self.hostingController?.view.window?.windowScene?.interfaceOrientation == .landscapeLeft {
                 ans -= safeInsets.right
             }
-            return ans
         } else {
-            var ans = edgeInset
+            ans = edgeInset
             if self.hostingController?.view.window?.windowScene?.interfaceOrientation == .landscapeRight {
                 ans += safeInsets.left
             }
-            return ans
         }
+        return max(0.0, min(max(0.0, screenWidth - width), ans))
     }
 
     public func clampedSwitcherTargetY(desiredOriginY: CGFloat?, panelHeight: CGFloat, screenHeight: CGFloat) -> CGFloat {
@@ -441,16 +629,18 @@ class AppInfoProvider {
 
     internal func bringDockHostingViewToFront() {
         guard let keyWindow = self.keyWindow, let hcView = self.hostingController?.view else { return }
-        if hcView.superview !== keyWindow {
-            keyWindow.addSubview(hcView)
+        let container = ensureOverlayContainer(in: keyWindow)
+        if hcView.superview !== container {
+            container.addSubview(hcView)
         }
-        keyWindow.bringSubviewToFront(hcView)
+        container.bringSubviewToFront(hcView)
+        keyWindow.bringSubviewToFront(container)
     }
 
     private func updateDockFrame(animated: Bool = true) {
         guard let hostingController = hostingController else { return }
 
-        let screenBounds = keyWindow!.bounds
+        let screenBounds = currentScreenBounds
         let currentFrame = hostingController.view.frame
         let newFrame: CGRect
         
@@ -581,9 +771,10 @@ class AppInfoProvider {
             let screenBounds = keyWindow.bounds
             let fullscreenMode = Self.isFullscreenSwitcherEnabled
             
-            // If not already in view hierarchy, add it
-            if hostingController.view.superview == nil {
-                keyWindow.addSubview(hostingController.view)
+            // If not already in view hierarchy, add it into the pass-through overlay container
+            let container = self.ensureOverlayContainer(in: keyWindow)
+            if hostingController.view.superview !== container {
+                container.addSubview(hostingController.view)
                 if fullscreenMode {
                     let size = self.switcherPanelSize(for: self.isCollapsed)
                     let initX = self.switcherTargetX(isOnRightEdge: self.isOnRightEdge, width: size.width, screenWidth: screenBounds.width, isCollapsedState: self.isCollapsed)

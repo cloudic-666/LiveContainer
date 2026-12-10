@@ -568,9 +568,14 @@ final class DockOverlayRootViewController: UIViewController {
             let dockView = AnyView(MultitaskDockSwiftView()
                 .environmentObject(self))
             
-            self.hostingController = UIHostingController(rootView: dockView)
-            self.hostingController?.view.autoresizingMask = []
-            self.hostingController?.view.backgroundColor = .clear
+            let hc = UIHostingController(rootView: dockView)
+            if #available(iOS 16.4, *) {
+                hc.safeAreaRegions = []
+            }
+            hc.view.autoresizingMask = []
+            hc.view.backgroundColor = .clear
+            hc.view.clipsToBounds = false
+            self.hostingController = hc
         }
         if Thread.isMainThread {
             createView()
@@ -1363,22 +1368,20 @@ public struct MultitaskDockSwiftView: View {
     
     @ViewBuilder
     private var fullscreenSwitcherBody: some View {
-        GeometryReader { g in
-            Group {
-                if dockManager.isCollapsed {
-                    SlimEdgeCapsuleView(dragOffset: $dragOffset, onSnapEnd: { translation, allowSideSwap in
-                        snapSwitcherAfterDrag(translation: translation, allowSideSwap: allowSideSwap, isCollapsedState: true)
-                    })
-                } else {
-                    FullscreenSwitcherPanelView(dragOffset: $dragOffset, onSnapEnd: { translation, allowSideSwap in
-                        snapSwitcherAfterDrag(translation: translation, allowSideSwap: allowSideSwap, isCollapsedState: false)
-                    })
-                }
+        Group {
+            if dockManager.isCollapsed {
+                SlimEdgeCapsuleView(dragOffset: $dragOffset, onSnapEnd: { translation, allowSideSwap in
+                    snapSwitcherAfterDrag(translation: translation, allowSideSwap: allowSideSwap, isCollapsedState: true)
+                })
+            } else {
+                FullscreenSwitcherPanelView(dragOffset: $dragOffset, onSnapEnd: { translation, allowSideSwap in
+                    snapSwitcherAfterDrag(translation: translation, allowSideSwap: allowSideSwap, isCollapsedState: false)
+                })
             }
-            .scaleEffect(dockManager.isVisible ? 1.0 : 0.9)
-            .offset(dragOffset)
-            .position(x: g.size.width / 2, y: g.size.height / 2)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scaleEffect(dockManager.isVisible ? 1.0 : 0.9)
+        .offset(dragOffset)
         .ignoresSafeArea()
         .animation(.spring(response: MultitaskDockManager.Constants.standardAnimationDuration, dampingFraction: MultitaskDockManager.Constants.standardSpringDamping), value: dockManager.isCollapsed)
         .animation(.spring(response: MultitaskDockManager.Constants.standardAnimationDuration, dampingFraction: MultitaskDockManager.Constants.standardSpringDamping), value: dockManager.isOnRightEdge)

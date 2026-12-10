@@ -477,7 +477,7 @@ final class DockOverlayContainerView: UIView {
         let headers = payload["headers"] as? [String: String]
         let startTime = payload["time"] as? Double ?? 0
         let rate = (payload["rate"] as? NSNumber)?.floatValue ?? 1.0
-        PiPManager.shared().startNativeMediaPiP(withURL: urlStr, headers: headers, startTime: startTime, rate: rate)
+        PiPManager.shared.startNativeMediaPiP(withURL: urlStr, headers: headers, startTime: startTime, rate: rate)
         collapseSwitcher()
     }
 
@@ -497,8 +497,8 @@ final class DockOverlayContainerView: UIView {
     }
 
     public func toggleActiveAppVideoPiP() {
-        if PiPManager.shared().isNativeMediaPiPActive() {
-            PiPManager.shared().stopNativeMediaPiP()
+        if PiPManager.shared.isNativeMediaPiPActive() {
+            PiPManager.shared.stopNativeMediaPiP()
             collapseSwitcher()
             return
         }

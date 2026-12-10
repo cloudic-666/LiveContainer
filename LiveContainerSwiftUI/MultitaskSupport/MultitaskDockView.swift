@@ -148,6 +148,7 @@ class AppInfoProvider {
     @Published var recentAppUUIDs: [String] = []
     @Published var isOnRightEdge: Bool = true
     private var activeEdgeGestures: [UIScreenEdgePanGestureRecognizer] = []
+    private var windowBoundsObservation: NSKeyValueObservation?
 
     @objc public var windowHostingView = VirtualWindowsHostView()
     internal var hostingController: UIHostingController<AnyView>?
@@ -317,11 +318,42 @@ class AppInfoProvider {
             name: UIDevice.orientationDidChangeNotification,
             object: nil
         )
+        // 监听窗口 bounds 变化：代码强制旋转时物理重力未变，UIDevice 通知不触发，靠 KVO 保证横屏侧边条不掉出屏幕
+        windowBoundsObservation = keyWindow?.observe(\.bounds, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async {
+                guard let self, self.isVisible else { return }
+                self.updateDockFrame(animated: false)
+            }
+        }
     }
     
     deinit {
+        windowBoundsObservation?.invalidate()
         NotificationCenter.default.removeObserver(self)
         NotificationCenter.default.removeObserver(self, name: UIDevice.orientationDidChangeNotification, object: nil)
+    }
+
+    public func toggleHostOrientation() {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else { return }
+        let target: UIInterfaceOrientationMask = scene.interfaceOrientation.isLandscape ? .portrait : .landscapeRight
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { error in
+            NSLog("[LiveContainer] Host rotate error: %@", error.localizedDescription)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            if self?.isVisible == true { self?.updateDockFrame(animated: false) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            if self?.isVisible == true { self?.updateDockFrame(animated: false) }
+        }
+    }
+
+    public func toggleActiveAppVideoPiP() {
+        let targetApp = apps.first(where: { $0.appUUID == activeAppUUID }) ?? apps.first
+        guard let app = targetApp,
+              let vc = app.view?._viewDelegate() as? DecoratedAppSceneViewController else { return }
+        vc.toggleVideoPiP()
+        collapseSwitcher()
     }
 
     @objc private func deviceOrientationDidChange() {
@@ -374,9 +406,9 @@ class AppInfoProvider {
         }
         let iconCount = max(apps.count, 1)
         let iconsHeight = CGFloat(iconCount) * 44.0 + CGFloat(max(0, iconCount - 1)) * 8.0
-        // top padding(10) + collapse(30) + spacing(8) + home(44) + spacing(8) + divider(1) + spacing(8) + icons + bottom padding(10)
-        let idealHeight = 119.0 + iconsHeight
-        let maxHeight = max(180.0, safeAreaHeight * 0.75)
+        // top(10) + collapse(30) + 8 + rotate(30) + 8 + pip(30) + 8 + home(44) + 8 + divider(1) + 8 + icons + bottom(10)
+        let idealHeight = 195.0 + iconsHeight
+        let maxHeight = max(210.0, safeAreaHeight * 0.85)
         return CGSize(width: 64.0, height: min(idealHeight, maxHeight))
     }
 
@@ -1602,6 +1634,35 @@ struct FullscreenSwitcherPanelView: View {
             .buttonStyle(.plain)
 
             Button(action: {
+                dockManager.toggleHostOrientation()
+                dockManager.collapseSwitcher()
+            }) {
+                Image(systemName: "rotate.right")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .frame(width: 44, height: 30)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(Color.primary.opacity(0.12))
+                    )
+            }
+            .buttonStyle(.plain)
+
+            Button(action: {
+                dockManager.toggleActiveAppVideoPiP()
+            }) {
+                Image(systemName: "pip.enter")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .frame(width: 44, height: 30)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(Color.primary.opacity(0.12))
+                    )
+            }
+            .buttonStyle(.plain)
+
+            Button(action: {
                 dockManager.returnToHomeScreen()
             }) {
                 ZStack {
@@ -1728,15 +1789,7 @@ struct SwitcherAppIconView: View {
             }
 
             Button {
-                if let scene = UIApplication.shared.connectedScenes
-                    .compactMap({ $0 as? UIWindowScene })
-                    .first(where: { $0.activationState == .foregroundActive }) ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
-                    let isLandscape = scene.interfaceOrientation.isLandscape
-                    let target: UIInterfaceOrientationMask = isLandscape ? .portrait : .landscapeRight
-                    scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { error in
-                        NSLog("[LiveContainer] Host rotate error: %@", error.localizedDescription)
-                    }
-                }
+                dockManager.toggleHostOrientation()
                 dockManager.collapseSwitcher()
             } label: {
                 Label("切换横 / 竖屏", systemImage: "rotate.right")

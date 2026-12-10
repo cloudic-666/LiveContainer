@@ -1713,10 +1713,33 @@ struct SwitcherAppIconView: View {
         .contextMenu {
             Button {
                 let vc = app.view?._viewDelegate() as? DecoratedAppSceneViewController
+                vc?.toggleVideoPiP()
+                dockManager.collapseSwitcher()
+            } label: {
+                Label("视频画中画 (16:9)", systemImage: "pip.enter")
+            }
+
+            Button {
+                let vc = app.view?._viewDelegate() as? DecoratedAppSceneViewController
                 vc?.togglePiP()
                 dockManager.collapseSwitcher()
             } label: {
-                Label("画中画 (PiP)", systemImage: "pip.enter")
+                Label("整屏画中画 (PiP)", systemImage: "rectangle.inset.bottomright.filled")
+            }
+
+            Button {
+                if let scene = UIApplication.shared.connectedScenes
+                    .compactMap({ $0 as? UIWindowScene })
+                    .first(where: { $0.activationState == .foregroundActive }) ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+                    let isLandscape = scene.interfaceOrientation.isLandscape
+                    let target: UIInterfaceOrientationMask = isLandscape ? .portrait : .landscapeRight
+                    scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { error in
+                        NSLog("[LiveContainer] Host rotate error: %@", error.localizedDescription)
+                    }
+                }
+                dockManager.collapseSwitcher()
+            } label: {
+                Label("切换横 / 竖屏", systemImage: "rotate.right")
             }
 
             Button {

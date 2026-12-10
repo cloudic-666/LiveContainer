@@ -15,6 +15,8 @@ API_AVAILABLE(ios(16.0))
 @property(nonatomic, strong) AVPictureInPictureVideoCallViewController *pipVideoCallViewController;
 @property(nonatomic, strong) AVPictureInPictureController *pipController;
 @property(nonatomic) AppSceneViewController* displayingVC;
+@property(nonatomic, assign) BOOL landscapeVideoMode;
+@property(nonatomic, weak) CALayer *observedBoundsLayer;
 @end
 
 
@@ -51,7 +53,31 @@ static PiPManager* sharedInstance = nil;
     return self;
 }
 
+- (void)removeBoundsObserver {
+    if (self.observedBoundsLayer) {
+        @try {
+            [self.observedBoundsLayer removeObserver:self forKeyPath:@"bounds"];
+        } @catch (__unused NSException *e) {}
+        self.observedBoundsLayer = nil;
+    }
+}
+
+- (CGSize)preferredPiPSizeForVC:(AppSceneViewController *)vc {
+    CGSize src = vc.view.bounds.size;
+    if (self.landscapeVideoMode && src.height > src.width) {
+        return CGSizeMake(480.0, 270.0);
+    }
+    if (src.width > 1 && src.height > 1) {
+        return src;
+    }
+    return CGSizeMake(480.0, 270.0);
+}
+
 - (void)startPiPWithVC:(AppSceneViewController*)vc {
+    [self startPiPWithVC:vc landscapeVideo:NO];
+}
+
+- (void)startPiPWithVC:(AppSceneViewController*)vc landscapeVideo:(BOOL)landscapeVideo {
     [self.pipController stopPictureInPicture];
     if(self.displayingVC) {
         [self.displayingDecoratedVC unminimizeWindowPiP];
@@ -59,17 +85,18 @@ static PiPManager* sharedInstance = nil;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)([self.pipController isPictureInPictureActive] * 0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         self.displayingVC = vc;
+        self.landscapeVideoMode = landscapeVideo;
         self.pipVideoCallViewController = [AVPictureInPictureVideoCallViewController new];
-        self.pipVideoCallViewController.preferredContentSize = vc.view.bounds.size;
+        self.pipVideoCallViewController.preferredContentSize = [self preferredPiPSizeForVC:vc];
         if(vc.usesHostingControllerAPI) {
             self.pipVideoCallContentView = [[UIView alloc] initWithFrame:self.pipVideoCallViewController.view.bounds];
-            //self.pipVideoCallContentView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
             self.pipVideoCallContentView.layer.anchorPoint = CGPointMake(0, 0);
             self.pipVideoCallContentView.layer.position = CGPointMake(0, 0);
             [self.pipVideoCallViewController.view addSubview:self.pipVideoCallContentView];
         } else {
             self.pipVideoCallContentView = vc.contentView;
         }
+        self.pipVideoCallViewController.view.clipsToBounds = YES;
         AVPictureInPictureControllerContentSource* contentSource =  [[AVPictureInPictureControllerContentSource alloc] initWithActiveVideoCallSourceView:vc.view contentViewController:self.pipVideoCallViewController];
         self.pipController = [[AVPictureInPictureController alloc] initWithContentSource:contentSource];
         self.pipController.canStartPictureInPictureAutomaticallyFromInline = YES;
@@ -97,11 +124,14 @@ static PiPManager* sharedInstance = nil;
         self.displayingVC.contentView.frame = CGRectMake(0, 0, self.displayingVC.view.bounds.size.width, self.displayingVC.view.bounds.size.height);
     }
     [self.pipVideoCallViewController.view addSubview:self.pipVideoCallContentView];
-    [self.pipVideoCallViewController.view.layer addObserver:self
-                                forKeyPath:@"bounds"
-                                   options:NSKeyValueObservingOptionNew
-                                   context:NULL];
-    self.pipVideoCallViewController.preferredContentSize = self.displayingVC.view.bounds.size;
+    [self removeBoundsObserver];
+    CALayer *targetLayer = self.pipVideoCallViewController.view.layer;
+    [targetLayer addObserver:self
+                  forKeyPath:@"bounds"
+                     options:NSKeyValueObservingOptionNew
+                     context:NULL];
+    self.observedBoundsLayer = targetLayer;
+    self.pipVideoCallViewController.preferredContentSize = [self preferredPiPSizeForVC:self.displayingVC];
     [self.displayingVC setBackgroundNotificationEnabled:false];
     self.displayingVC.shouldIgnoreSceneUpdates = YES;
 }
@@ -118,6 +148,7 @@ static PiPManager* sharedInstance = nil;
 }
 
 - (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
+    [self removeBoundsObserver];
     [self.displayingVC.view insertSubview:self.displayingVC.contentView atIndex:0];
     [self.displayingVC setBackgroundNotificationEnabled:true];
     // resize if needed (eg orientation differs)
@@ -132,14 +163,35 @@ static PiPManager* sharedInstance = nil;
 }
 
 - (void)pictureInPictureController:(AVPictureInPictureController *)pictureInPictureController failedToStartPictureInPictureWithError:(NSError *)error {
+    [self removeBoundsObserver];
     NSLog(@"%@", error.description);
 }
 
 - (void)observeValueForKeyPath:(NSString*)keyPath ofObject:(NSObject*)object change:(NSDictionary<NSString *,id> *) change context:(void *) context {
     CGRect rect = [change[@"new"] CGRectValue];
-    CGFloat scale = self.displayingVC.usesHostingControllerAPI ? self.displayingVC.scaleRatio : 1;
-    CGAffineTransform transform1 = CGAffineTransformScale(CGAffineTransformIdentity, rect.size.width / self.displayingVC.contentView.bounds.size.width/scale,rect.size.height /self.displayingVC.contentView.bounds.size.height/scale);
-    self.pipVideoCallContentView.transform = transform1;
+    CGFloat contentW = self.displayingVC.contentView.bounds.size.width;
+    CGFloat contentH = self.displayingVC.contentView.bounds.size.height;
+    if (contentW <= 1.0 || contentH <= 1.0 || rect.size.width <= 1.0 || rect.size.height <= 1.0) {
+        return;
+    }
+    CGFloat scale = (self.displayingVC.usesHostingControllerAPI && self.displayingVC.scaleRatio > 0.01) ? self.displayingVC.scaleRatio : 1.0;
+    if (self.landscapeVideoMode && contentH > contentW) {
+        // 竖屏播放页居中裁切为 16:9 横屏小窗：宽度铺满小窗，垂直居中对齐画面正中的视频区域
+        CGFloat sx = rect.size.width / (contentW * scale);
+        CGFloat scaledH = contentH * scale * sx;
+        CGFloat ty = (rect.size.height - scaledH) * 0.5;
+        self.pipVideoCallContentView.transform = CGAffineTransformConcat(
+            CGAffineTransformMakeScale(sx, sx),
+            CGAffineTransformMakeTranslation(0, ty)
+        );
+    } else {
+        CGAffineTransform transform1 = CGAffineTransformScale(
+            CGAffineTransformIdentity,
+            rect.size.width / contentW / scale,
+            rect.size.height / contentH / scale
+        );
+        self.pipVideoCallContentView.transform = transform1;
+    }
 }
 
 @end

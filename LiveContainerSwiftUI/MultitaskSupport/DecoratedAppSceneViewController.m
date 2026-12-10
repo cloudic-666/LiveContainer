@@ -293,6 +293,14 @@
     }
 }
 
+- (void)toggleVideoPiP {
+    if ([PiPManager.shared isPiPWithVC:self.appSceneVC]) {
+        [PiPManager.shared stopPiP];
+    } else {
+        [PiPManager.shared startPiPWithVC:self.appSceneVC landscapeVideo:YES];
+    }
+}
+
 - (void)minimizeWindowPiP {
     [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
         self.view.alpha = 0;

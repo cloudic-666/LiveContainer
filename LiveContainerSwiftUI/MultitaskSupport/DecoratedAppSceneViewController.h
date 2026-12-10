@@ -20,6 +20,7 @@ API_AVAILABLE(ios(16.0))
 - (void)closeWindow;
 - (void)maximizeWindow;
 - (void)togglePiP;
+- (void)toggleVideoPiP;
 - (void)hideForSwitcher;
 @property(nonatomic, copy) void (^pidAvailableHandler)(NSNumber *pid, NSError *error);
 @end

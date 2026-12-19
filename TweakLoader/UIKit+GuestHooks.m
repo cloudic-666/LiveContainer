@@ -805,6 +805,19 @@ static void LCPostHostOrientationMask(UIInterfaceOrientationMask mask) {
     );
 }
 
+static void LCPostHostIdleTimerDisabled(BOOL disabled) {
+    [NSUserDefaults.lcSharedDefaults setBool:disabled forKey:@"LCHostRequestedIdleTimerDisabled"];
+    [NSUserDefaults.lcSharedDefaults setDouble:[[NSDate date] timeIntervalSince1970] forKey:@"LCHostRequestedIdleTimerTS"];
+    [NSUserDefaults.lcSharedDefaults synchronize];
+    CFNotificationCenterPostNotification(
+        CFNotificationCenterGetDarwinNotifyCenter(),
+        CFSTR("com.livecontainer.host.setIdleTimerDisabled"),
+        NULL,
+        NULL,
+        true
+    );
+}
+
 static BOOL LCTryRelayPlayerToHostPiP(AVPlayer *player) {
     if (!player) return NO;
     AVAsset *asset = player.currentItem.asset;
@@ -912,6 +925,15 @@ static void LCGuestMediaRelaySyncCallback(CFNotificationCenterRef center, void *
     });
 }
 
+@implementation UIApplication (LCHostBridge)
+- (void)hook_lc_setIdleTimerDisabled:(BOOL)idleTimerDisabled {
+    [self hook_lc_setIdleTimerDisabled:idleTimerDisabled];
+    if (NSUserDefaults.isLiveProcess) {
+        LCPostHostIdleTimerDisabled(idleTimerDisabled);
+    }
+}
+@end
+
 @implementation UIWindowScene (LCHostBridge)
 - (void)hook_lc_requestGeometryUpdateWithPreferences:(UIWindowSceneGeometryPreferences *)geometryPreferences errorHandler:(void (^)(NSError * _Nonnull))errorHandler API_AVAILABLE(ios(16.0)) {
     if (NSUserDefaults.isLiveProcess && [geometryPreferences isKindOfClass:UIWindowSceneGeometryPreferencesIOS.class]) {
@@ -1018,6 +1040,7 @@ static void LCGuestMediaRelaySyncCallback(CFNotificationCenterRef center, void *
 
 static void LCHostBridgeSetupIfNeeded(void) {
     if (!NSUserDefaults.isLiveProcess) return;
+    swizzle(UIApplication.class, @selector(setIdleTimerDisabled:), @selector(hook_lc_setIdleTimerDisabled:));
     if (@available(iOS 16.0, *)) {
         swizzle(UIWindowScene.class, @selector(requestGeometryUpdateWithPreferences:errorHandler:), @selector(hook_lc_requestGeometryUpdateWithPreferences:errorHandler:));
     }

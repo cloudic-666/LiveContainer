@@ -129,16 +129,13 @@ class AppInfoProvider {
 @available(iOS 16.0, *)
 final class DockOverlayWindow: UIWindow {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        guard let rootView = rootViewController?.view else { return nil }
-        let converted = convert(point, to: rootView)
-        for subview in rootView.subviews.reversed() {
-            guard !subview.isHidden, subview.alpha > 0.01, subview.isUserInteractionEnabled else { continue }
-            let subPoint = rootView.convert(converted, to: subview)
-            if let hit = subview.hitTest(subPoint, with: event) {
-                return hit
-            }
+        guard let hit = super.hitTest(point, with: event) else { return nil }
+        // 仅命中透明底板（窗口自身或 rootViewController.view）时放行穿透；
+        // 命中侧边栏/胶囊，或系统挂载到窗口上的 .contextMenu / 弹窗容器时全部正常响应点击。
+        if hit === self || hit === rootViewController?.view {
+            return nil
         }
-        return nil
+        return hit
     }
 }
 
@@ -430,6 +427,24 @@ final class DockOverlayRootViewController: UIViewController {
             nil,
             .deliverImmediately
         )
+        CFNotificationCenterAddObserver(
+            center,
+            observer,
+            { _, _, _, _, _ in
+                DispatchQueue.main.async {
+                    MultitaskDockManager.shared.handleGuestIdleTimerRequest()
+                }
+            },
+            "com.livecontainer.host.setIdleTimerDisabled" as CFString,
+            nil,
+            .deliverImmediately
+        )
+    }
+
+    private func handleGuestIdleTimerRequest() {
+        let defaults = LCUtils.appGroupUserDefault
+        let disabled = defaults.bool(forKey: "LCHostRequestedIdleTimerDisabled")
+        UIApplication.shared.isIdleTimerDisabled = disabled
     }
 
     private func applyHostOrientationMask(_ target: UIInterfaceOrientationMask) {
@@ -859,6 +874,9 @@ final class DockOverlayRootViewController: UIViewController {
     }
     
     @objc public func hideDock() {
+        DispatchQueue.main.async {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
         guard isVisible, let hostingController = hostingController else { return }
         
         DispatchQueue.main.async {

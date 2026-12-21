@@ -80,7 +80,35 @@
             }
         }
         
-        UIViewController *rootVC = ((UIWindowScene *)UIApplication.sharedApplication.connectedScenes.anyObject).keyWindow.rootViewController;
+        UIWindowScene *activeScene = nil;
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            if (ws.activationState == UISceneActivationStateForegroundActive) {
+                activeScene = ws;
+                break;
+            }
+            if (!activeScene) activeScene = ws;
+        }
+        UIWindow *hostWindow = nil;
+        for (UIWindow *w in activeScene.windows) {
+            if ([NSStringFromClass(w.class) containsString:@"DockOverlayWindow"]) continue;
+            if (w.isKeyWindow && w.rootViewController) {
+                hostWindow = w;
+                break;
+            }
+            if (!hostWindow && !w.isHidden && w.rootViewController) {
+                hostWindow = w;
+            }
+        }
+        UIViewController *rootVC = hostWindow.rootViewController;
+        if (!bundleId.length || !dataUUID.length || !rootVC) {
+            NSString *reason = !bundleId.length ? @"Missing guest bundle identifier."
+                : (!dataUUID.length ? @"Missing guest container identifier." : @"Host root view controller unavailable.");
+            NSError *err = [NSError errorWithDomain:displayName ?: @"LiveContainer" code:3 userInfo:@{NSLocalizedDescriptionKey: reason}];
+            if (completionHandler) completionHandler(nil, err);
+            return;
+        }
         DecoratedAppSceneViewController *launcherView = [[DecoratedAppSceneViewController alloc] initWindowName:displayName bundleId:bundleId dataUUID:dataUUID rootVC:rootVC];
         // Wire PID callback
         launcherView.pidAvailableHandler = completionHandler;

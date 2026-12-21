@@ -9,6 +9,7 @@ import Foundation
 import SwiftUI
 import UIKit
 import Combine
+import AVFoundation
 
 // MARK: - App Info Provider
 class AppInfoProvider {
@@ -209,6 +210,7 @@ final class DockOverlayRootViewController: UIViewController {
     private var dockOverlayRootVC: DockOverlayRootViewController?
     private var pendingPanelPiPFallbackWorkItem: DispatchWorkItem?
     private var lastHandledPiPTimestamp: Double = 0
+    private var bgSilentPlayer: AVAudioPlayer?
 
     @objc public var windowHostingView = VirtualWindowsHostView()
     internal var hostingController: UIHostingController<AnyView>?
@@ -439,12 +441,76 @@ final class DockOverlayRootViewController: UIViewController {
             nil,
             .deliverImmediately
         )
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self else { return }
+            if let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+               AVAudioSession.InterruptionType(rawValue: raw) == .ended {
+                self.syncBackgroundKeepAlive()
+            }
+        }
     }
 
     private func handleGuestIdleTimerRequest() {
         let defaults = LCUtils.appGroupUserDefault
         let disabled = defaults.bool(forKey: "LCHostRequestedIdleTimerDisabled")
         UIApplication.shared.isIdleTimerDisabled = disabled
+    }
+
+    private static func makeSilentWAVData(durationSeconds: Int = 1, sampleRate: Int = 8000) -> Data {
+        let numChannels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let blockAlign: UInt16 = numChannels * (bitsPerSample / 8)
+        let byteRate = UInt32(sampleRate) * UInt32(blockAlign)
+        let dataSize = UInt32(max(1, durationSeconds)) * byteRate
+        func appendLE<T: FixedWidthInteger>(_ d: inout Data, _ v: T) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+        var d = Data(capacity: 44 + Int(dataSize))
+        d.append(contentsOf: "RIFF".utf8)
+        appendLE(&d, UInt32(36) + dataSize)
+        d.append(contentsOf: "WAVE".utf8)
+        d.append(contentsOf: "fmt ".utf8)
+        appendLE(&d, UInt32(16))
+        appendLE(&d, UInt16(1))
+        appendLE(&d, numChannels)
+        appendLE(&d, UInt32(sampleRate))
+        appendLE(&d, byteRate)
+        appendLE(&d, blockAlign)
+        appendLE(&d, bitsPerSample)
+        d.append(contentsOf: "data".utf8)
+        appendLE(&d, dataSize)
+        d.append(Data(count: Int(dataSize)))
+        return d
+    }
+
+    @objc public func syncBackgroundKeepAlive() {
+        let enabled = LCUtils.appGroupUserDefault.bool(forKey: "LCBackgroundKeepAlive")
+        let shouldRun = enabled && !apps.isEmpty
+        if shouldRun {
+            if let player = bgSilentPlayer, player.isPlaying { return }
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try session.setActive(true)
+                let player = try AVAudioPlayer(data: Self.makeSilentWAVData())
+                player.numberOfLoops = -1
+                player.volume = 0.0
+                player.prepareToPlay()
+                if player.play() {
+                    bgSilentPlayer = player
+                }
+            } catch {
+                NSLog("[LiveContainer] Background keep-alive audio error: %@", error.localizedDescription)
+            }
+        } else {
+            bgSilentPlayer?.stop()
+            bgSilentPlayer = nil
+        }
     }
 
     private func applyHostOrientationMask(_ target: UIInterfaceOrientationMask) {
@@ -808,6 +874,7 @@ final class DockOverlayRootViewController: UIViewController {
             } else if self.isVisible {
                 self.updateDockFrame()
             }
+            self.syncBackgroundKeepAlive()
         }
     }
     
@@ -870,12 +937,15 @@ final class DockOverlayRootViewController: UIViewController {
                 hostingController.view.transform = .identity
             }
             self.bringDockHostingViewToFront()
+            self.syncBackgroundKeepAlive()
         }
     }
     
     @objc public func hideDock() {
         DispatchQueue.main.async {
             UIApplication.shared.isIdleTimerDisabled = false
+            self.bgSilentPlayer?.stop()
+            self.bgSilentPlayer = nil
         }
         guard isVisible, let hostingController = hostingController else { return }
         
@@ -1144,6 +1214,7 @@ final class DockOverlayRootViewController: UIViewController {
                 self.updateDockFrame()
             }
             self.bringDockHostingViewToFront()
+            self.syncBackgroundKeepAlive()
         }
     }
     
@@ -1211,6 +1282,7 @@ final class DockOverlayRootViewController: UIViewController {
             }
             self.setupEdgeGestureRecognizers()
             self.bringDockHostingViewToFront()
+            self.syncBackgroundKeepAlive()
         }
     }
 
@@ -1223,6 +1295,7 @@ final class DockOverlayRootViewController: UIViewController {
             }
             self.setupEdgeGestureRecognizers()
             self.bringDockHostingViewToFront()
+            self.syncBackgroundKeepAlive()
         }
     }
     

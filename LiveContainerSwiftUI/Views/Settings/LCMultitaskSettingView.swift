@@ -20,6 +20,7 @@ struct LCMultitaskSettingView: View {
     @AppStorage("LCHideCollapsedDock", store: LCUtils.appGroupUserDefault) var hideCollapsedDock: Bool = false
     @AppStorage("LCRedirectURLToHost", store: LCUtils.appGroupUserDefault) var redirectURLToHost = false
     @AppStorage("LCFullscreenSwitcherMode", store: LCUtils.appGroupUserDefault) var fullscreenSwitcherMode: Bool = true
+    @AppStorage("LCBackgroundKeepAlive", store: LCUtils.appGroupUserDefault) var backgroundKeepAlive: Bool = false
     
     var body: some View {
         List {
@@ -27,8 +28,14 @@ struct LCMultitaskSettingView: View {
                 Toggle(isOn: $fullscreenSwitcherMode) {
                     Text("全屏瞬切模式")
                 }
+                Toggle(isOn: $backgroundKeepAlive) {
+                    Text("多任务后台保活")
+                }
+                .onChange(of: backgroundKeepAlive) { _ in
+                    MultitaskDockManager.shared.syncBackgroundKeepAlive()
+                }
             } footer: {
-                Text("开启后默认以无边框全屏启动多任务应用并隐藏窗口标题栏；轻点侧边小胶囊一键切回上一个应用，向内轻滑展开后台切换条，点选后自动隐身。关闭可随时恢复原版小窗模式。")
+                Text("全屏瞬切模式默认以无边框全屏启动多任务应用并隐藏标题栏；开启多任务后台保活后，有运行中的应用时将以极低功耗静音音频保活，减少切后台被杀概率（会略微增加耗电，关闭所有应用后自动释放）。")
             }
             
             Section {

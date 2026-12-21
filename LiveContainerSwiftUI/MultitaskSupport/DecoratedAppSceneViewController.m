@@ -22,14 +22,16 @@
     self = [super initWithNibName:nil bundle:nil];
     self.view = [[UIStackView alloc] initWithFrame:self.view.frame];
     [MultitaskDockManager.shared.windowHostingView addSubview:self.view];
-    [rootVC addChildViewController:self];
+    if (rootVC) {
+        [rootVC addChildViewController:self];
+    }
     
     _dataUUID = dataUUID;
     _scaleRatio = 1.0;
     BOOL fullscreenSwitcher = [MultitaskDockManager isFullscreenSwitcherEnabled];
     _isMaximized = fullscreenSwitcher || [NSUserDefaults.lcUserDefaults boolForKey:@"LCLaunchMultitaskMaximized"];
     _appSceneVC = [[AppSceneViewController alloc] initWithBundleId:bundleId dataUUID:dataUUID delegate:self];
-    self.title = windowName;
+    self.title = windowName ?: @"";
     [self setupDecoratedView];
     
     [MultitaskDockManager.shared addRunningApp:windowName appUUID:dataUUID view:self.view];
@@ -103,7 +105,19 @@
     frame.origin = CGPointMake(rootViewCenter.x - frame.size.width / 2, rootViewCenter.y - frame.size.height / 2);
     
     if(_isMaximized) {
-        UIWindow *targetWindow = self.view.window ?: ((UIWindowScene *)UIApplication.sharedApplication.connectedScenes.anyObject).keyWindow;
+        UIWindow *targetWindow = self.view.window;
+        if (!targetWindow || [NSStringFromClass(targetWindow.class) containsString:@"DockOverlayWindow"]) {
+            targetWindow = nil;
+            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                if (![scene isKindOfClass:UIWindowScene.class]) continue;
+                for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                    if ([NSStringFromClass(w.class) containsString:@"DockOverlayWindow"]) continue;
+                    if (w.isKeyWindow) { targetWindow = w; break; }
+                    if (!targetWindow && !w.isHidden) targetWindow = w;
+                }
+                if (targetWindow && targetWindow.isKeyWindow) break;
+            }
+        }
         CGRect windowFrame = targetWindow ? targetWindow.frame : self.view.superview.bounds;
         UIEdgeInsets insets = targetWindow ? targetWindow.safeAreaInsets : UIEdgeInsetsZero;
         CGRect maxFrame = UIEdgeInsetsInsetRect(windowFrame, insets);

@@ -32,7 +32,9 @@ struct LCMultitaskSettingView: View {
                     Text("多任务后台保活")
                 }
                 .onChange(of: backgroundKeepAlive) { _ in
-                    MultitaskDockManager.shared.syncBackgroundKeepAlive()
+                    if #available(iOS 16.0, *) {
+                        MultitaskDockManager.shared.syncBackgroundKeepAlive()
+                    }
                 }
             } footer: {
                 Text("全屏瞬切模式默认以无边框全屏启动多任务应用并隐藏标题栏；开启多任务后台保活后，有运行中的应用时将以极低功耗静音音频保活，减少切后台被杀概率（会略微增加耗电，关闭所有应用后自动释放）。")
